@@ -11614,7 +11614,8 @@ function messageEvent(ev, selfId, { format: format2 = "array" } = {}) {
     return {
         ...common,
         message_type: "private",
-        sub_type: "friend",
+        sub_type: ev.temporaryGroupId ? "group" : "friend",
+        ...Number(ev.temporaryGroupId) > 0 ? { group_id: Number(ev.temporaryGroupId), temp_source: 0 } : {},
         ...ev.self ? { target_id: Number(ev.peer) } : {},
         sender: { user_id: Number(ev.sender.uin), nickname: ev.sender.nickname ?? "", sex: "unknown", age: 0 }
     };
@@ -12201,6 +12202,8 @@ function decodeMessageBody(msg, selfUin, droppedFields = 0, { forward = false, c
         kind: "private",
         ...base,
         peer: base.self ? String(from.toUin ?? 0) : senderUin,
+        privateMessageType: msgType,
+        ...msgType === 141 ? { temporaryGroupId: String(from.forward?.tempGroupUin ?? 0) } : {},
         sequence: head.ntMsgSeq ?? head.sequence ?? 0,
         clientSequence: head.sequence ?? 0,
         sender: { ...base.sender, nickname: from.forward?.friendName ?? "" },
@@ -12255,7 +12258,7 @@ var init_inbound = __esm({
         PushMsg = wireType("msg_push.proto", "PushMsg");
         FileExtra = wireType("elements_in.proto", "FileExtra");
         MSG_TYPE = Object.freeze({ PRIVATE: 166, GROUP: 82, PRIVATE_VOICE: 208, PRIVATE_FILE: 529 });
-        LIVE_PRIVATE_TYPES = new Set([166, 208, 529]);
+        LIVE_PRIVATE_TYPES = new Set([166, 208, 529, 141]);
         FORWARD_PRIVATE_TYPES = new Set([166, 9, 208, 529, 141]);
         isFileReceipt = (f) => f?.downloadFlag === 2 || f?.fileType === 1 && f?.subcmd === 2;
     }
@@ -13686,7 +13689,7 @@ var init_actions = __esm({
                 last_uploader_name: d.lastUploaderName
             }))
         });
-        groupInfo = (g) => ({ group_id: Number(g.groupId), group_name: g.name, group_remark: g.remark ?? "", member_count: g.memberCount, max_member_count: g.maxMemberCount, group_all_shut: 0 });
+        groupInfo = (g) => ({ group_id: Number(g.groupId), group_name: g.name, group_remark: g.remark ?? "", member_count: g.memberCount, max_member_count: g.maxMemberCount, group_all_shut: Number.isInteger(g.shutUpAllTimestamp) && g.shutUpAllTimestamp >= 0 ? (g.shutUpAllTimestamp > Math.floor(Date.now() / 1000) ? -1 : 0) : null });
         memberInfo = (groupId, m) => ({
             group_id: Number(groupId),
             user_id: Number(m.uin),
@@ -14204,6 +14207,19 @@ var init_outbound = __esm({
                     };
                 }
                 const clientSequence = this.clientSequence = this.clientSequence + 1 >>> 0;
+                const temporary = resolved2.temporaryPrivateRoute;
+                if (temporary) {
+                    // A real incoming141 established this route. tempGroupUin is already the wire groupUin.
+                    const bytes = Request.encode({
+                        routingHead: { grpTmp: { groupUin: BigInt(temporary.groupUin), toUid: temporary.toUid } },
+                        messageBody: { richText: { elems } },
+                        clientSequence,
+                        random,
+                        syncCookie: wireType("send_msg.proto", "MessageControl").encode({ msgFlag: Math.floor(this.now() / 1e3) })
+                    });
+                    // prepare() omits scalar zeros; temporary contentHead requires both explicit zeros.
+                    return { clientSequence, bytes: Buffer.concat([bytes, Buffer.from([18, 6, 8, 1, 16, 0, 24, 0])]) };
+                }
                 return {
                     clientSequence,
                     bytes: Request.encode({
@@ -14437,7 +14453,8 @@ async function fetchGroupList(transport) {
         maxMemberCount: g.info?.memberMax ?? 0,
         ownerUid: g.info?.groupOwner?.uid ?? "",
         createdTime: g.info?.createdTime ?? 0,
-        remark: g.customInfo?.remark ?? ""
+        remark: g.customInfo?.remark ?? "",
+        shutUpAllTimestamp: g.info ? (g.info.shutUpAllTimestamp ?? 0) : null
     }));
 }
 function friendListRequest(cookie2) {
@@ -14707,6 +14724,9 @@ var init_directory = __esm({
             memberCached(groupId, uin) {
                 const hit = this.cache.get(`members:${groupId}`);
                 return hit?.value.find((x) => x.uin === String(uin)) ?? null;
+            }
+            friendCached(uin) {
+                return this.cache.get("friends")?.value.find((f) => f.uin === String(uin)) ?? null;
             }
             async friends({ fresh: fresh2 = false } = {}) {
                 return this.#get("friends", async () => {
@@ -19540,6 +19560,8 @@ var init_core = __esm({
                 })]).finally(() => clearTimeout(t));
         };
         UpperCore = class extends EventEmitter2 {
+            #temporaryPrivateRoutes = new Map();
+            #temporaryPrivateAccount = "";
             constructor(transport, { index = new MessageIndex(), log = () => {
             }, capture = null, directory = null, highway = null, fetchImpl = fetch, images = null, qzone = null, webFetch = fetch, downloads = null } = {}) {
                 super();
@@ -19652,6 +19674,7 @@ var init_core = __esm({
                 }
                 if (ev.unsupported.length)
                     this.log.limited("upperUnsupportedElements", { upperUnsupportedElements: ev.unsupported, kind: ev.kind });
+                this.#rememberTemporaryPrivateRoute(ev);
                 if (ev.sender.uid)
                     this.index.learnUid(ev.sender.uin, ev.sender.uid);
                 if (ev.recipientUid)
@@ -19661,6 +19684,45 @@ var init_core = __esm({
                 if (ev.reply)
                     this.#linkReply(ev);
                 this.#deliver(ev);
+            }
+            #syncTemporaryPrivateAccount() {
+                const account = String(this.selfUin);
+                if (this.#temporaryPrivateAccount !== account) {
+                    this.#temporaryPrivateRoutes.clear();
+                    this.#temporaryPrivateAccount = account;
+                }
+            }
+            #rememberTemporaryPrivateRoute(ev) {
+                this.#syncTemporaryPrivateAccount();
+                if (ev.kind !== "private" || ev.self)
+                    return;
+                const peer = String(ev.peer);
+                if (ev.privateMessageType === 166) {
+                    this.#temporaryPrivateRoutes.delete(peer);
+                    return;
+                }
+                if (ev.privateMessageType !== 141)
+                    return;
+                this.#temporaryPrivateRoutes.delete(peer);
+                const groupUin = Number(ev.temporaryGroupId), peerUin = Number(peer), toUid = ev.sender.uid;
+                if (!Number.isInteger(groupUin) || groupUin < 1e4 || groupUin > 4294967295 || !Number.isInteger(peerUin) || peerUin < 1e4 || peerUin > 4294967295 || String(ev.sender.uin) !== peer || !/^u_[A-Za-z0-9_-]{22}$/.test(toUid))
+                    return;
+                this.#temporaryPrivateRoutes.set(peer, { groupUin, toUid, at: Date.now() });
+                while (this.#temporaryPrivateRoutes.size > 1024)
+                    this.#temporaryPrivateRoutes.delete(this.#temporaryPrivateRoutes.keys().next().value);
+            }
+            #temporaryPrivateRoute(target) {
+                this.#syncTemporaryPrivateAccount();
+                if (target.kind !== "private" || this.closed)
+                    return null;
+                const peer = String(target.id), route = this.#temporaryPrivateRoutes.get(peer);
+                if (!route)
+                    return null;
+                if (Date.now() - route.at >= 30 * 60 * 1e3 || this.directory.friendCached?.(peer)) {
+                    this.#temporaryPrivateRoutes.delete(peer);
+                    return null;
+                }
+                return { groupUin: route.groupUin, toUid: route.toUid };
             }
             #handleNotice(ev) {
                 const unknown = new Map();
@@ -20117,7 +20179,7 @@ var init_core = __esm({
                 const segments = resolved2.segments;
                 if (!segments.length)
                     throw Object.assign(new Error("NERONET_SEGMENT_INVALID: nothing is left to send"), { code: "NERONET_SEGMENT_INVALID" });
-                const receipt = await this.sender.send(target, segments, resolved2);
+                const receipt = await this.sender.send(target, segments, { ...resolved2, temporaryPrivateRoute: this.#temporaryPrivateRoute(target) });
                 await this.#retainImages(resolved2.uploaded.values());
                 const stored = segments.map((seg) => {
                     const u = resolved2.uploaded.get(seg);
@@ -20856,6 +20918,7 @@ var init_core = __esm({
                 this.qzone.close();
                 const result3 = await this.deliveries.close({ drainMs });
                 this.closed = true;
+                this.#temporaryPrivateRoutes.clear();
                 if (!result3.drained || result3.cancelled)
                     this.log.write({ upperDeliveriesCancelledAtStop: result3.cancelled, drained: result3.drained });
                 try {
