@@ -16381,6 +16381,7 @@ async function postFrame(server, path47, frame, conn) {
         conn.server = server;
     }
     try {
+        conn.assertCurrent?.();
         return Buffer.from(await postHighwayFrame(conn.socket, server.host, path47, frame, { idleMs: HIGHWAY.idleMs, totalMs: Math.max(1, conn.deadline - Date.now()) }));
     }
     catch (e) {
@@ -16477,7 +16478,7 @@ var init_highway = __esm({
                     throw new HighwayError("session", "response has no upload servers");
                 return { sigSession: c.sigSession, servers: [...servers2.values()] };
             }
-            async upload({ commandId, bytes, source, fileMd5, extend }) {
+            async upload({ commandId, bytes, source, fileMd5, extend, assertCurrent = null }) {
                 const uin = String(this.transport.uin ?? "");
                 const size = source ? source.size : bytes.length;
                 const read = source ? (o, l) => source.read(o, l) : async (o, l) => bytes.subarray(o, o + l);
@@ -16486,16 +16487,20 @@ var init_highway = __esm({
                 const stopped = () => new HighwayError("cancelled", "the gateway is stopping");
                 if (this.closed)
                     throw stopped();
+                assertCurrent?.();
                 const session = await this.session();
+                assertCurrent?.();
                 await reviewHighwayEndpoints(session.servers);
+                assertCurrent?.();
                 const path47 = `/cgi-bin/httpconn?htcmd=0x6FF0087&uin=${uin}`;
-                const conn = { socket: null, server: null, deadline: Date.now() + HIGHWAY.uploadTimeoutMs, cancelled: false };
+                const conn = { socket: null, server: null, deadline: Date.now() + HIGHWAY.uploadTimeoutMs, cancelled: false, assertCurrent };
                 if (this.closed)
                     throw stopped();
                 this.active.add(conn);
                 let server = 0;
                 try {
                     for (let offset = 0; offset < size;) {
+                        assertCurrent?.();
                         let chunk2;
                         if (conn.cancelled)
                             throw stopped();
@@ -16505,9 +16510,11 @@ var init_highway = __esm({
                         catch (e) {
                             throw new HighwayError("source", `reading at ${offset} failed: ${e?.message ?? e}`, e);
                         }
+                        assertCurrent?.();
                         const chunkMd5 = md5(chunk2);
                         let transportFailures = 0, busy = 0;
                         for (;;) {
+                            assertCurrent?.();
                             const head = buildHead({ uin, commandId, fileSize: size, offset, length: chunk2.length, chunkMd5, fileMd5, sigSession: session.sigSession, extend, retryTimes: transportFailures + busy });
                             let body;
                             try {
@@ -16516,8 +16523,10 @@ var init_highway = __esm({
                                 if (Date.now() > conn.deadline)
                                     throw new HighwayError("timeout", `upload exceeded ${HIGHWAY.uploadTimeoutMs} ms at ${offset}/${size}`);
                                 body = await this.post(session.servers[server], path47, packFrame(head, chunk2), conn);
+                                assertCurrent?.();
                             }
                             catch (e) {
+                                assertCurrent?.();
                                 if (e instanceof HighwayError)
                                     throw e;
                                 if (conn.cancelled)
@@ -17244,12 +17253,13 @@ function requestedPic(scene, image) {
         ...scene === "group" ? { extData: { subType: image.subType, textSummary: image.summary } } : { bytesPbReserveC2c: C2cPicReserve.encode({ subType: image.subType, summary: image.summary }) }
     };
 }
-function buildUploadRequest(scene, target, image, clientRandomId) {
+function buildUploadRequest(scene, target, image, clientRandomId, temporaryPrivateRoute = null) {
     const s = IMAGE_UPLOAD[scene];
+    const routingHead = scene === "private" && temporaryPrivateRoute ? wireType("send_msg.proto", "RoutingHead").encode({ grpTmp: { groupUin: BigInt(temporaryPrivateRoute.groupUin), toUid: temporaryPrivateRoute.toUid } }) : null;
     return {
         reqHead: {
             common: { requestId: 1, command: 100 },
-            scene: { requestType: 2, businessType: 1, sceneType: s.sceneType, ...scene === "group" ? { group: { groupUin: Number(target) } } : { c2c: { accountType: 2, targetUid: String(target) } } },
+            scene: { requestType: 2, businessType: 1, sceneType: s.sceneType, ...scene === "group" ? { group: { groupUin: Number(target) } } : { c2c: { accountType: 2, targetUid: String(target), ...routingHead ? { routingHead } : {} } } },
             client: { agentType: 2 }
         },
         upload: {
@@ -17276,12 +17286,13 @@ function finalizeMsgInfo(upload, pic) {
         }
     });
 }
-async function uploadImage(transport, highway, scene, target, image, { clientRandomId = randomId() } = {}) {
+async function uploadImage(transport, highway, scene, target, image, { clientRandomId = randomId(), temporaryPrivateRoute = null, assertCurrent = null } = {}) {
     if (scene === "private" && !target)
         throw new MediaUploadError("private image needs the recipient uid");
+    assertCurrent?.();
     let body;
     try {
-        body = await invokeOidb(transport, uploadService(scene), buildUploadRequest(scene, target, image, clientRandomId));
+        body = await invokeOidb(transport, uploadService(scene), buildUploadRequest(scene, target, image, clientRandomId, temporaryPrivateRoute));
     }
     catch (e) {
         throw new MediaUploadError(`upload request failed: ${e?.message ?? e}`, e);
@@ -17291,9 +17302,10 @@ async function uploadImage(transport, highway, scene, target, image, { clientRan
     const upload = body.upload;
     if (!upload?.msgInfo?.msgInfoBody?.length)
         throw new MediaUploadError("server response has no msgInfo");
+    assertCurrent?.();
     const fastUpload = !upload.uKey;
     if (!fastUpload)
-        await highway.upload({ commandId: IMAGE_UPLOAD[scene].highwayCommandId, bytes: image.bytes, fileMd5: image.md5, extend: buildExtend({ uKey: upload.uKey, ipv4s: upload.ipv4s, msgInfoBody: upload.msgInfo.msgInfoBody }, image.sha1) });
+        await highway.upload({ commandId: IMAGE_UPLOAD[scene].highwayCommandId, bytes: image.bytes, fileMd5: image.md5, extend: buildExtend({ uKey: upload.uKey, ipv4s: upload.ipv4s, msgInfoBody: upload.msgInfo.msgInfoBody }, image.sha1), assertCurrent });
     const body0 = upload.msgInfo.msgInfoBody[0];
     const pic = body0.picture;
     const url = pic?.urlPath ? "https://" + (pic.domain || "multimedia.nt.qq.com.cn") + pic.urlPath + (pic.ext?.originalParameter ?? "") : ntImageUrlFromFileId(body0.index?.fileUuid, scene === "group");
@@ -19562,6 +19574,7 @@ var init_core = __esm({
         UpperCore = class extends EventEmitter2 {
             #temporaryPrivateRoutes = new Map();
             #temporaryPrivateAccount = "";
+            #temporaryPrivateGeneration = 0;
             constructor(transport, { index = new MessageIndex(), log = () => {
             }, capture = null, directory = null, highway = null, fetchImpl = fetch, images = null, qzone = null, webFetch = fetch, downloads = null } = {}) {
                 super();
@@ -19690,6 +19703,7 @@ var init_core = __esm({
                 if (this.#temporaryPrivateAccount !== account) {
                     this.#temporaryPrivateRoutes.clear();
                     this.#temporaryPrivateAccount = account;
+                    this.#temporaryPrivateGeneration++;
                 }
             }
             #rememberTemporaryPrivateRoute(ev) {
@@ -19707,7 +19721,7 @@ var init_core = __esm({
                 const groupUin = Number(ev.temporaryGroupId), peerUin = Number(peer), toUid = ev.sender.uid;
                 if (!Number.isInteger(groupUin) || groupUin < 1e4 || groupUin > 4294967295 || !Number.isInteger(peerUin) || peerUin < 1e4 || peerUin > 4294967295 || String(ev.sender.uin) !== peer || !/^u_[A-Za-z0-9_-]{22}$/.test(toUid))
                     return;
-                this.#temporaryPrivateRoutes.set(peer, { groupUin, toUid, at: Date.now() });
+                this.#temporaryPrivateRoutes.set(peer, Object.freeze({ groupUin, toUid, at: Date.now() }));
                 while (this.#temporaryPrivateRoutes.size > 1024)
                     this.#temporaryPrivateRoutes.delete(this.#temporaryPrivateRoutes.keys().next().value);
             }
@@ -19722,7 +19736,22 @@ var init_core = __esm({
                     this.#temporaryPrivateRoutes.delete(peer);
                     return null;
                 }
-                return { groupUin: route.groupUin, toUid: route.toUid };
+                return route;
+            }
+            #privateImageSession(target) {
+                const route = this.#temporaryPrivateRoute(target);
+                const session = Object.freeze({ account: String(this.selfUin), generation: this.#temporaryPrivateGeneration, route });
+                this.#assertPrivateImageSession(target, session);
+                return session;
+            }
+            #assertPrivateImageSession(target, session) {
+                if (!session)
+                    return;
+                const current = this.#temporaryPrivateRoute(target), uid2 = this.index.uidOf(target.id);
+                // Record identity also invalidates identical-field refreshes and account away/back cycles.
+                if (this.closed || !this.deliveries.accepting || String(this.selfUin) !== session.account || this.#temporaryPrivateGeneration !== session.generation || current !== session.route || session.route && uid2 && uid2 !== session.route.toUid)
+                    throw Object.assign(new Error("NERONET_TEMPORARY_SESSION_INVALID: private image session changed or expired"), { code: "NERONET_TEMPORARY_SESSION_INVALID" });
+                this.#requireOnline();
             }
             #handleNotice(ev) {
                 const unknown = new Map();
@@ -19938,7 +19967,7 @@ var init_core = __esm({
                 if (seg)
                     seg.data.id = String(id);
             }
-            async #resolve(target, segments) {
+            async #resolve(target, segments, imageSession = null) {
                 const strict = this.strictSegments === true;
                 const mentions = new Map(), degraded = [], kept = [];
                 for (const [index, seg] of segments.entries()) {
@@ -20007,18 +20036,20 @@ var init_core = __esm({
                     const placeholders = new Map(segments.filter((s) => MEDIA.has(s.type)).map((s) => [s, { text: { str: "" } }]));
                     segmentsToElements(segments, { mentions, reply, faces, images: placeholders, scene: target.kind });
                 }
-                const uploaded = await this.#uploadImages(target, segments);
+                const uploaded = await this.#uploadImages(target, segments, imageSession);
                 const images = new Map([...uploaded].map(([seg, u]) => [seg, u.elem]));
                 return { segments, degraded, mentions, reply, faces, images, uploaded };
             }
-            async #uploadImages(target, segments) {
+            async #uploadImages(target, segments, imageSession = null) {
                 const images = new Map();
                 const list = segments.filter((s) => s.type === "image" || s.type === "record" || s.type === "video");
                 if (!list.length)
                     return images;
                 let peerUid = "";
                 if (target.kind === "private") {
-                    peerUid = this.index.uidOf(target.id) || (await this.directory.profile(String(target.id)).catch(() => ({}))).uid || "";
+                    this.#assertPrivateImageSession(target, imageSession);
+                    peerUid = imageSession?.route?.toUid || this.index.uidOf(target.id) || (await this.directory.profile(String(target.id)).catch(() => ({}))).uid || "";
+                    this.#assertPrivateImageSession(target, imageSession);
                     if (!peerUid)
                         throw Object.assign(new Error("NERONET_SEGMENT_INVALID: recipient uid unknown; cannot upload an image"), { code: "NERONET_SEGMENT_INVALID" });
                 }
@@ -20043,16 +20074,18 @@ var init_core = __esm({
                         images.set(seg, await this.#uploadAv(transport, highway, target, peerUid, seg));
                         continue;
                     }
+                    this.#assertPrivateImageSession(target, imageSession);
                     let source = pickMediaSource(seg.data ?? {});
                     const known = source && !/[\\/:]/.test(source) && !fs20.existsSync(source) ? this.index.findMedia?.(source) : null;
                     if (known?.url)
                         source = known.url;
                     if (/^https:\/\//i.test(source))
                         source = await this.rkeys.resign(source, target.kind === "group").catch(() => source);
+                    this.#assertPrivateImageSession(target, imageSession);
                     const { bytes, fileName: fileName2 } = await loadMediaSource(source, { what: "image", maxBytes: IMAGE_MAX_BYTES, fetchImpl: this.fetchImpl });
                     const subType = Number(seg.data?.sub_type ?? seg.data?.subType ?? 0) || 0;
                     const image = describeImage(bytes, { fileName: fileName2, subType, summary: seg.data?.summary ? String(seg.data.summary) : "" });
-                    images.set(seg, { ...await uploadImage(transport, highway, target.kind, target.kind === "group" ? target.id : peerUid, image), bytes });
+                    images.set(seg, { ...await uploadImage(transport, highway, target.kind, target.kind === "group" ? target.id : peerUid, image, { temporaryPrivateRoute: imageSession?.route, assertCurrent: () => this.#assertPrivateImageSession(target, imageSession) }), bytes });
                 }
                 return images;
             }
@@ -20175,11 +20208,13 @@ var init_core = __esm({
                 return { fileId: r.fileId, messageId, sequence: receipt.sequence, time: receipt.time };
             }
             async #sendSegments(target, request) {
-                const resolved2 = await this.#resolve(target, request);
+                const imageSession = target.kind === "private" && request.some((s) => s.type === "image") ? this.#privateImageSession(target) : null;
+                const resolved2 = await this.#resolve(target, request, imageSession);
                 const segments = resolved2.segments;
                 if (!segments.length)
                     throw Object.assign(new Error("NERONET_SEGMENT_INVALID: nothing is left to send"), { code: "NERONET_SEGMENT_INVALID" });
-                const receipt = await this.sender.send(target, segments, { ...resolved2, temporaryPrivateRoute: this.#temporaryPrivateRoute(target) });
+                this.#assertPrivateImageSession(target, imageSession);
+                const receipt = await this.sender.send(target, segments, { ...resolved2, temporaryPrivateRoute: imageSession ? imageSession.route : this.#temporaryPrivateRoute(target) });
                 await this.#retainImages(resolved2.uploaded.values());
                 const stored = segments.map((seg) => {
                     const u = resolved2.uploaded.get(seg);
@@ -20912,6 +20947,7 @@ var init_core = __esm({
             async close({ drainMs = DELIVERY_DRAIN_MS } = {}) {
                 if (this.closed)
                     return { drained: true, cancelled: 0 };
+                this.#temporaryPrivateGeneration++;
                 this.readState.close();
                 this.groupNotices.close();
                 this.groupPages.close();
