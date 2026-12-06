@@ -24501,6 +24501,7 @@ async function postFrame(server, path64, frame, conn) {
         conn.server = server;
     }
     try {
+        conn.assertCurrent?.();
         return Buffer.from(await postHighwayFrame(conn.socket, server.host, path64, frame, { idleMs: HIGHWAY.idleMs, totalMs: Math.max(1, conn.deadline - Date.now()) }));
     }
     catch (e) {
@@ -24597,7 +24598,7 @@ var init_highway = __esm({
                     throw new HighwayError("session", "response has no upload servers");
                 return { sigSession: c.sigSession, servers: [...servers2.values()] };
             }
-            async upload({ commandId, bytes, source, fileMd5, extend }) {
+            async upload({ commandId, bytes, source, fileMd5, extend, assertCurrent = null }) {
                 const uin = String(this.transport.uin ?? "");
                 const size = source ? source.size : bytes.length;
                 const read = source ? (o, l) => source.read(o, l) : async (o, l) => bytes.subarray(o, o + l);
@@ -24606,16 +24607,20 @@ var init_highway = __esm({
                 const stopped = () => new HighwayError("cancelled", "the gateway is stopping");
                 if (this.closed)
                     throw stopped();
+                assertCurrent?.();
                 const session = await this.session();
+                assertCurrent?.();
                 await reviewHighwayEndpoints(session.servers);
+                assertCurrent?.();
                 const path64 = `/cgi-bin/httpconn?htcmd=0x6FF0087&uin=${uin}`;
-                const conn = { socket: null, server: null, deadline: Date.now() + HIGHWAY.uploadTimeoutMs, cancelled: false };
+                const conn = { socket: null, server: null, deadline: Date.now() + HIGHWAY.uploadTimeoutMs, cancelled: false, assertCurrent };
                 if (this.closed)
                     throw stopped();
                 this.active.add(conn);
                 let server = 0;
                 try {
                     for (let offset = 0; offset < size;) {
+                        assertCurrent?.();
                         let chunk2;
                         if (conn.cancelled)
                             throw stopped();
@@ -24625,9 +24630,11 @@ var init_highway = __esm({
                         catch (e) {
                             throw new HighwayError("source", `reading at ${offset} failed: ${e?.message ?? e}`, e);
                         }
+                        assertCurrent?.();
                         const chunkMd5 = md5(chunk2);
                         let transportFailures = 0, busy = 0;
                         for (;;) {
+                            assertCurrent?.();
                             const head = buildHead({ uin, commandId, fileSize: size, offset, length: chunk2.length, chunkMd5, fileMd5, sigSession: session.sigSession, extend, retryTimes: transportFailures + busy });
                             let body;
                             try {
@@ -24636,8 +24643,10 @@ var init_highway = __esm({
                                 if (Date.now() > conn.deadline)
                                     throw new HighwayError("timeout", `upload exceeded ${HIGHWAY.uploadTimeoutMs} ms at ${offset}/${size}`);
                                 body = await this.post(session.servers[server], path64, packFrame(head, chunk2), conn);
+                                assertCurrent?.();
                             }
                             catch (e) {
+                                assertCurrent?.();
                                 if (e instanceof HighwayError)
                                     throw e;
                                 if (conn.cancelled)
@@ -25596,9 +25605,10 @@ function finalizeMsgInfo(upload, pic) {
         }
     });
 }
-async function uploadImage(transport, highway, scene, target, image, { clientRandomId = randomId(), tempGroupId } = {}) {
+async function uploadImage(transport, highway, scene, target, image, { clientRandomId = randomId(), tempGroupId, assertCurrent = null } = {}) {
     if (scene === "private" && !target)
         throw new MediaUploadError("private image needs the recipient uid");
+    assertCurrent?.();
     let body;
     try {
         body = await invokeOidb(transport, uploadService(scene), buildUploadRequest(scene, target, image, clientRandomId, { tempGroupId }));
@@ -25606,6 +25616,7 @@ async function uploadImage(transport, highway, scene, target, image, { clientRan
     catch (e) {
         throw new MediaUploadError(`upload request failed: ${e?.message ?? e}`, e);
     }
+    assertCurrent?.();
     if (body.respHead?.retCode)
         throw new MediaUploadError(`server refused (${body.respHead.retCode} ${body.respHead.message ?? ""})`.trim());
     const upload = body.upload;
@@ -25613,7 +25624,8 @@ async function uploadImage(transport, highway, scene, target, image, { clientRan
         throw new MediaUploadError("server response has no msgInfo");
     const fastUpload = !upload.uKey;
     if (!fastUpload)
-        await highway.upload({ commandId: IMAGE_UPLOAD[scene].highwayCommandId, bytes: image.bytes, fileMd5: image.md5, extend: buildExtend({ uKey: upload.uKey, ipv4s: upload.ipv4s, msgInfoBody: upload.msgInfo.msgInfoBody }, image.sha1) });
+        await highway.upload({ commandId: IMAGE_UPLOAD[scene].highwayCommandId, bytes: image.bytes, fileMd5: image.md5, extend: buildExtend({ uKey: upload.uKey, ipv4s: upload.ipv4s, msgInfoBody: upload.msgInfo.msgInfoBody }, image.sha1), assertCurrent });
+    assertCurrent?.();
     const body0 = upload.msgInfo.msgInfoBody[0];
     const pic = body0.picture;
     const url = pic?.urlPath ? "https://" + (pic.domain || "multimedia.nt.qq.com.cn") + pic.urlPath + (pic.ext?.originalParameter ?? "") : ntImageUrlFromFileId(body0.index?.fileUuid, scene === "group");
@@ -28189,9 +28201,7 @@ var init_receive = __esm({
                     return;
                 const sessions = this.core.tempSessions, key2 = `${ev.peer}:${ev.tempGroupId}`;
                 sessions.delete(key2);
-                sessions.set(key2, Date.now() + TEMP_SESSION_MS);
-                if (sessions.size > 1e4)
-                    sessions.delete(sessions.keys().next().value);
+                this.core.rememberTempSession(ev.peer, ev.tempGroupId, ev.sender.uid, Date.now() + TEMP_SESSION_MS);
             }
         };
     }
@@ -28692,7 +28702,7 @@ var init_send = __esm({
                 const rs = kept.find((s) => s.type === "reply");
                 if (rs) {
                     const rec = core2.index.get(Number(rs.data?.id));
-                    const found = rec && rec.scene === target.kind && rec.peer === String(target.id) && rec.sequence > 0;
+                    const found = rec && rec.scene === target.kind && rec.peer === String(target.id) && rec.sequence > 0 && String(rec.tempGroupId ?? "") === String(target.tempGroupId ?? "");
                     if (!found && strict)
                         throw Object.assign(new Error("NERONET_SEGMENT_INVALID: reply target not found in this conversation"), { code: "NERONET_SEGMENT_INVALID" });
                     if (!found) {
@@ -28736,7 +28746,9 @@ var init_send = __esm({
                     return images;
                 let peerUid = "";
                 if (target.kind === "private") {
-                    peerUid = core2.index.uidOf(target.id) || (await core2.directory.profile(String(target.id)).catch(() => ({}))).uid || "";
+                    target.assertCurrent?.();
+                    peerUid = target.tempGroupId ? target.uid : core2.index.uidOf(target.id) || (await core2.directory.profile(String(target.id)).catch(() => ({}))).uid || "";
+                    target.assertCurrent?.();
                     if (!peerUid)
                         throw Object.assign(new Error("NERONET_SEGMENT_INVALID: recipient uid unknown; cannot upload an image"), { code: "NERONET_SEGMENT_INVALID" });
                 }
@@ -28761,16 +28773,19 @@ var init_send = __esm({
                         images.set(seg, await this.#uploadAv(transport, highway, target, peerUid, seg));
                         continue;
                     }
+                    target.assertCurrent?.();
                     let source = pickMediaSource(seg.data ?? {});
                     const known = source && !/[\\/:]/.test(source) && !fs51.existsSync(source) ? core2.index.findMedia?.(source) : null;
                     if (known?.url)
                         source = known.url;
                     if (/^https:\/\//i.test(source))
                         source = await core2.rkeys.resign(source, target.kind === "group").catch(() => source);
+                    target.assertCurrent?.();
                     const { bytes, fileName: fileName2 } = await loadMediaSource(source, { what: "image", maxBytes: IMAGE_MAX_BYTES, fetchImpl: core2.fetchImpl });
+                    target.assertCurrent?.();
                     const subType = Number(seg.data?.sub_type ?? seg.data?.subType ?? 0) || 0;
                     const image = describeImage(bytes, { fileName: fileName2, subType, summary: seg.data?.summary ? String(seg.data.summary) : "" });
-                    images.set(seg, { ...await uploadImage(transport, highway, target.kind, target.kind === "group" ? target.id : peerUid, image, { tempGroupId: target.tempGroupId }), bytes });
+                    images.set(seg, { ...await uploadImage(transport, highway, target.kind, target.kind === "group" ? target.id : peerUid, image, { tempGroupId: target.tempGroupId, assertCurrent: target.assertCurrent }), bytes });
                 }
                 return images;
             }
@@ -28816,18 +28831,22 @@ var init_send = __esm({
             }
             async #tempTarget(target, segments) {
                 const core2 = this.core;
-                const key2 = `${target.id}:${target.tempGroupId}`, until = core2.tempSessions.get(key2);
-                if (!(until > Date.now())) {
+                const key2 = `${target.id}:${target.tempGroupId}`, session = core2.tempSessions.get(key2);
+                if (!(session?.until > Date.now()) || core2.tempSessionAccount !== String(core2.selfUin)) {
                     core2.tempSessions.delete(key2);
                     throw Object.assign(new Error(`NERONET_TEMP_SESSION_UNKNOWN: ${target.id} has not written to the bot from group ${target.tempGroupId} in the last 7 days`), { code: "NERONET_TEMP_SESSION_UNKNOWN" });
                 }
                 const upload = segments.find((s) => ["record", "video", "file", "forward", "node"].includes(s.type));
                 if (upload)
                     throw Object.assign(new Error(`NERONET_SEGMENT_UNSUPPORTED: ${upload.type} in a temp session`), { code: "NERONET_SEGMENT_UNSUPPORTED" });
-                const uid2 = core2.index.uidOf(String(target.id)) || (await core2.directory.profile(String(target.id)).catch(() => ({}))).uid || "";
-                if (!uid2)
-                    throw Object.assign(new Error(`NERONET_TARGET_UNKNOWN: uid of ${target.id}`), { code: "NERONET_TARGET_UNKNOWN" });
-                return { ...target, uid: uid2 };
+                const account = String(core2.selfUin);
+                const assertCurrent = () => {
+                    const uid2 = core2.index.uidOf(String(target.id));
+                    if (core2.closed || !core2.deliveries.accepting || !core2.online || String(core2.selfUin) !== account || core2.tempSessions.get(key2) !== session || !(session.until > Date.now()) || uid2 && uid2 !== session.toUid)
+                        throw Object.assign(new Error("NERONET_TEMPORARY_SESSION_INVALID: temporary session changed or expired"), { code: "NERONET_TEMPORARY_SESSION_INVALID" });
+                };
+                assertCurrent();
+                return { ...target, uid: session.toUid, assertCurrent };
             }
             async #sendFile(target, plan) {
                 const core2 = this.core;
@@ -28881,10 +28900,13 @@ var init_send = __esm({
             }
             async #sendSegments(target, request) {
                 const core2 = this.core;
+                target.assertCurrent?.();
                 const resolved2 = await this.#resolve(target, request);
+                target.assertCurrent?.();
                 const segments = resolved2.segments;
                 if (!segments.length)
                     throw Object.assign(new Error("NERONET_SEGMENT_INVALID: nothing is left to send"), { code: "NERONET_SEGMENT_INVALID" });
+                target.assertCurrent?.();
                 const receipt = await core2.sender.send(target, segments, resolved2);
                 await this.#retainImages(resolved2.uploaded.values());
                 const stored = segments.map((seg) => {
@@ -29041,12 +29063,10 @@ var init_core = __esm({
                 super();
                 this.transport = transport;
                 this.tempSessions = new Map();
+                this.tempSessionAccount = String(transport.uin ?? "");
                 try {
-                    for (const s of index?.recentTempSessions?.(Math.floor(Date.now() / 1e3) - 7 * 86400) ?? []) {
-                        const key2 = `${s.peer}:${s.tempGroupId}`;
-                        this.tempSessions.delete(key2);
-                        this.tempSessions.set(key2, s.time * 1e3 + 7 * 864e5);
-                    }
+                    for (const s of index?.recentTempSessions?.(Math.floor(Date.now() / 1e3) - 7 * 86400) ?? [])
+                        this.rememberTempSession(s.peer, s.tempGroupId, s.toUid, s.time * 1e3 + 7 * 864e5);
                 }
                 catch {
                 }
@@ -29104,6 +29124,21 @@ var init_core = __esm({
                 this.receiver = new Receiver(this);
                 this.sending = new Sending(this);
             }
+            rememberTempSession(peer, groupId, toUid, until) {
+                const account = String(this.selfUin);
+                if (this.tempSessionAccount !== account) {
+                    this.tempSessions.clear();
+                    this.tempSessionAccount = account;
+                }
+                const key2 = `${peer}:${groupId}`;
+                this.tempSessions.delete(key2);
+                const validId = (id) => /^\d+$/.test(String(id)) && Number.isInteger(Number(id)) && Number(id) >= 1e4 && Number(id) <= 4294967295;
+                if (!validId(peer) || !validId(groupId) || !/^u_[A-Za-z0-9_-]{22}$/.test(toUid ?? "") || !Number.isFinite(until) || until <= Date.now())
+                    return;
+                this.tempSessions.set(key2, Object.freeze({ until, toUid }));
+                while (this.tempSessions.size > 1e4)
+                    this.tempSessions.delete(this.tempSessions.keys().next().value);
+            }
             get deliveryQueue() {
                 return this.deliveries.idle();
             }
@@ -29129,6 +29164,11 @@ var init_core = __esm({
                 }
             }
             networkChanged() {
+                const account = String(this.selfUin);
+                if (this.tempSessionAccount !== account) {
+                    this.tempSessions.clear();
+                    this.tempSessionAccount = account;
+                }
                 this.receiver.networkChanged();
             }
             async mediaUrl(m, scene, peer) {
@@ -30000,6 +30040,7 @@ var init_core = __esm({
                     return { drained: true, cancelled: 0 };
                 const result2 = await this.drain({ drainMs });
                 this.closed = true;
+                this.tempSessions.clear();
                 try {
                     this.index.close?.();
                 }
@@ -34941,8 +34982,16 @@ var init_message_store = __esm({
                 return r ? this.#row(r) : null;
             }
             recentTempSessions(sinceSec) {
-                const rows = this.db.prepare("SELECT peer, identity_key, time FROM messages WHERE scene = 'private' AND self = 0 AND identity_key LIKE 'private:%:t%' AND time >= ? ORDER BY time ASC").all(Number(sinceSec) || 0);
-                return rows.map((r) => ({ peer: String(r.peer), tempGroupId: /^private:[^:]+:t(\d+):/.exec(String(r.identity_key))?.[1], time: Number(r.time) })).filter((r) => r.tempGroupId);
+                const rows = this.db.prepare("SELECT peer, identity_key, time, sender_json FROM messages WHERE scene = 'private' AND self = 0 AND identity_key LIKE 'private:%:t%' AND time >= ? ORDER BY time ASC").all(Number(sinceSec) || 0);
+                return rows.flatMap((r) => {
+                    try {
+                        const sender = JSON.parse(r.sender_json), tempGroupId = /^private:[^:]+:t(\d+):/.exec(String(r.identity_key))?.[1];
+                        return tempGroupId && String(sender.uin) === String(r.peer) ? [{ peer: String(r.peer), tempGroupId, toUid: sender.uid, time: Number(r.time) }] : [];
+                    }
+                    catch {
+                        return [];
+                    }
+                });
             }
             #row(r) {
                 const temp = /^private:[^:]+:t(\d+):/.exec(String(r.identity_key ?? ""))?.[1];
