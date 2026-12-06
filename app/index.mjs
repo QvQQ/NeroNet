@@ -21996,7 +21996,7 @@ var init_actions = __esm({
                 last_uploader_name: d.lastUploaderName
             }))
         });
-        allShut = (value) => value == null ? null : value ? -1 : 0;
+        allShut = (value) => Number.isInteger(value) && value >= 0 && value <= 4294967295 ? value === 0 ? 0 : -1 : null;
         groupInfo = (g) => ({ group_id: Number(g.groupId), group_name: g.name, group_remark: g.remark ?? "", member_count: g.memberCount, max_member_count: g.maxMemberCount, group_all_shut: allShut(g.allShut) });
         memberInfo = (groupId, m) => ({
             group_id: Number(groupId),
@@ -22973,10 +22973,10 @@ var init_directory = __esm({
                 const generation = this.generations.get(key2) ?? 0;
                 const p2 = (async () => {
                     try {
-                        const value = await load();
-                        this.failures.delete(key2);
-                        if ((this.generations.get(key2) ?? 0) !== generation)
+                        const value = await Promise.resolve().then(load);
+                        if ((this.generations.get(key2) ?? 0) !== generation || this.inflight.get(key2) !== p2)
                             return value;
+                        this.failures.delete(key2);
                         this.cache.delete(key2);
                         this.cache.set(key2, { at: this.now(), value });
                         while (this.cache.size > this.maxEntries)
@@ -22984,13 +22984,16 @@ var init_directory = __esm({
                         return value;
                     }
                     catch (error) {
-                        this.failures.set(key2, { at: this.now(), error });
-                        if (this.failures.size > this.maxEntries)
-                            this.failures.delete(this.failures.keys().next().value);
+                        if ((this.generations.get(key2) ?? 0) === generation && this.inflight.get(key2) === p2) {
+                            this.failures.set(key2, { at: this.now(), error });
+                            if (this.failures.size > this.maxEntries)
+                                this.failures.delete(this.failures.keys().next().value);
+                        }
                         throw error;
                     }
                     finally {
-                        this.inflight.delete(key2);
+                        if (this.inflight.get(key2) === p2)
+                            this.inflight.delete(key2);
                     }
                 })();
                 this.inflight.set(key2, p2);
@@ -23026,6 +23029,8 @@ var init_directory = __esm({
             }
             invalidate(key2) {
                 this.cache.delete(key2);
+                this.failures.delete(key2);
+                this.inflight.delete(key2);
                 this.generations.set(key2, (this.generations.get(key2) ?? 0) + 1);
                 if (this.generations.size > this.maxEntries)
                     this.generations.delete(this.generations.keys().next().value);
