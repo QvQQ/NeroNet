@@ -358,3 +358,15 @@ test('group-admin remains opt-in while list and info remain readable by default'
   assert.equal(defaults.has('get_group_info'), true);
   assert.equal(b.resolveActionPolicy({ profiles: ['group-admin'] }).actions.has('set_group_whole_ban'), true);
 });
+
+for(const kind of ['profile','members','friends'])test(`late invalidated ${kind} result cannot overwrite current UID index`,async()=>{
+  const old=deferred(),current=deferred(),learned=new Map();let loads=0;
+  const values=uid=>kind==='profile'?{uin:String(PEER),uid}:[{uin:String(PEER),uid}];
+  const directory=new b.Directory(null,{learnUid:(uin,uid)=>learned.set(uin,uid),fetchers:{[kind]:()=>++loads===1?old.promise:current.promise}});
+  const key=kind==='profile'?`profile:${PEER}`:kind==='members'?`members:${GROUP}`:'friends';
+  const read=()=>kind==='profile'?directory.profile(String(PEER)):kind==='members'?directory.members(String(GROUP)):directory.friends();
+  const before=read();await turn();directory.invalidate(key);const after=read();await turn();
+  current.resolve(values('u_zyxwvutsrqponmlkjihgfe'));await after;
+  old.resolve(values('u_abcdefghijklmnopqrstuv'));await before;
+  assert.equal(learned.get(String(PEER)),'u_zyxwvutsrqponmlkjihgfe');
+});

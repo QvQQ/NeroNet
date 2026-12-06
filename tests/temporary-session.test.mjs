@@ -6,11 +6,11 @@ import net from 'node:net';
 import dns from 'node:dns/promises';
 import {loadBundle, SELF, PEER, GROUP, UID, TIMESTAMP} from './bundle-helper.mjs';
 const OTHER_UID='u_zyxwvutsrqponmlkjihgfe';
-const bundle=await loadBundle(`init_core(); init_actions();
+const bundle=await loadBundle(`init_core(); init_actions(); init_native_client();
 const ProbeEnvelope=wireType('oidb.proto','OidbEnvelope');
 const ProbeRouting=wireType('send_msg.proto','RoutingHead');
 function probeReview(fn){const saved=reviewHighwayEndpoints;reviewHighwayEndpoints=fn;return()=>{reviewHighwayEndpoints=saved;};}
-init_message_store(); export {SqliteMessageStore,postFrame,UpperCore,Directory,createActions,PushMsg,Request,Response,UploadRequest,UploadResponse,ProbeEnvelope,ProbeRouting,HighwayClient,SessionResponse,RespHead,ReqHead,packFrame,unpackFrame,probeReview,MessageIndex};`);
+init_message_store(); export {NativeClient,SqliteMessageStore,postFrame,UpperCore,Directory,createActions,PushMsg,Request,Response,UploadRequest,UploadResponse,ProbeEnvelope,ProbeRouting,HighwayClient,SessionResponse,RespHead,ReqHead,packFrame,unpackFrame,probeReview,MessageIndex};`);
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQAAAABJRU5ErkJggg==', 'base64');
 const inlineImage = {type:'image',data:{file:'base64://'+PNG.toString('base64'),summary:'[fixture]'}};
 const remoteImage = {type:'image',data:{file:'https://example.invalid/offline.png',summary:'[fixture]'}};
@@ -189,4 +189,42 @@ test('default TCP connection completion checks validity before HTTP writes', asy
   await entered.promise; valid=false; socket.emit('connect');
   assert.match((await result)?.message ?? 'posted', /NERONET_TEMPORARY_SESSION_INVALID/);
   assert.equal(writes.length,0); assert.equal(socket.destroyed,true);
+});
+
+for (const kind of ['send','oidb','highway']) test(`native capacity queue revalidates temporary ${kind} before write`, async () => {
+  const f=fixture(); await f.incoming();
+  const client=new bundle.NativeClient(12345,{socketPath:'/tmp/neronet-offline-unused.sock'});
+  client.hello=true;client.uin=SELF;client.msf=1;
+  const writes=[];client.socket={write(frame,cb){writes.push(frame);cb?.();},destroy(){}};
+  for(let i=100;i<116;i++)client.pending.set(i,{});
+  let run;
+  if(kind==='send'){f.core.sender.transport=client;run=()=>f.send([{type:'text',data:{text:'fixture'}}]);}
+  if(kind==='oidb'){f.core.transport=client;run=()=>f.send();}
+  if(kind==='highway'){const hw=new bundle.HighwayClient(client);f.core.highway=hw;
+    // The fixture's OIDB must request a Highway upload.
+    const t=f.transport,send=t.send;t.send=async function(cmd,bytes){const r=await send.call(this,cmd,bytes);if(cmd.includes('11c5')){const e=bundle.ProbeEnvelope.decode(r.body);const b=bundle.UploadResponse.decode(e.body);b.upload.uKey='fixture';e.body=bundle.UploadResponse.encode(b);return {body:bundle.ProbeEnvelope.encode(e)};}return r;};
+    run=()=>f.send();}
+  const result=run().then(()=>null,e=>e);await new Promise(setImmediate);
+  const queued=client.queue.length;await f.incoming();client.pending.clear();client.startQueued();
+  for(const pending of [...client.pending.values()])pending.finish(null,{body:bundle.Response.encode({privateSequence:77,timestamp1:TIMESTAMP})});
+  const error=await result;
+  assert.equal(queued,1);assert.equal(writes.length,0);
+  assert.match(error?.message??'sent',/NERONET_TEMPORARY_SESSION_INVALID/);
+});
+for(const stage of ['retry','dns','redirect','body'])test(`source ${stage} wait cannot authorize another side effect after refresh`,async()=>{
+  const p=pause(),f=fixture();await f.incoming();let calls=0,readCalls=0;
+  const rawFetch=async()=>{calls++;
+    if(stage==='retry'&&calls===1){p.entered.resolve();await p.release.promise;throw Error('fixture failure');}
+    if(stage==='redirect'&&calls===1)return {status:302,headers:new Headers({location:'/second.png'}),body:{async cancel(){p.entered.resolve();await p.release.promise;}}};
+    if(stage==='body')return {ok:true,status:200,headers:new Headers(),body:{getReader(){return {async read(){readCalls++;if(readCalls===1){p.entered.resolve();await p.release.promise;return {done:false,value:PNG};}return {done:true};},releaseLock(){},cancel(){return Promise.resolve();}};}}};
+    return new Response(PNG);
+  };
+  // Reuse the bundle's actual checkedFetch through a newly constructed core.
+  const core=new bundle.UpperCore(f.transport,{directory:f.directory,highway:f.core.highway,fetchImpl:rawFetch,
+    lookup:async()=>{if(stage==='dns'){p.entered.resolve();await p.release.promise;}return [{address:'8.8.8.8',family:4}];}});
+  cores.add(core);core.index.learnUid(PEER,UID);core.rememberTempSession(PEER,GROUP,UID,clock+7*864e5);
+  const actions=bundle.createActions(core,{appVersion:'offline-test'});const result=actions.send_private_msg({user_id:PEER,group_id:GROUP,message:[remoteImage]}).then(()=>null,e=>e);
+  await p.entered.promise;core.rememberTempSession(PEER,GROUP,UID,clock+7*864e5);p.release.resolve();
+  const error=await result;assert.match(error?.message??'sent',/NERONET_TEMPORARY_SESSION_INVALID/);
+  assert.equal(calls,stage==='dns'?0:1);if(stage==='body')assert.equal(readCalls,1);
 });

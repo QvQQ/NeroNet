@@ -11059,7 +11059,13 @@ var init_native_client = __esm({
                 if (pending.acked && pending.reply)
                     pending.finish(null, pending.reply);
             }
-            send(cmd, body, { replyTimeoutMs = this.timeoutMs, wantReply = true } = {}) {
+            send(cmd, body, { replyTimeoutMs = this.timeoutMs, wantReply = true, assertCurrent = null } = {}) {
+                try {
+                    assertCurrent?.();
+                }
+                catch (error) {
+                    return Promise.reject(error);
+                }
                 if (this.businessPaused)
                     return Promise.reject(Error("NERONET_APPLICATION_PAUSED"));
                 if (!this.isLoggedIn)
@@ -11072,11 +11078,11 @@ var init_native_client = __esm({
                 if (size < 1 || size > WIRE.requestBodyLimit || Buffer.byteLength(String(cmd ?? "")) > WIRE.commandLimit)
                     return Promise.reject(Object.assign(Error(`NERONET_REQUEST_TOO_LARGE: ${size} bytes (at most ${WIRE.requestBodyLimit})`), { code: "NERONET_REQUEST_TOO_LARGE" }));
                 if (this.inNative < WIRE.requestCapacity && !this.queue.length)
-                    return this.start(cmd, body, replyTimeoutMs);
+                    return this.start(cmd, body, replyTimeoutMs, assertCurrent);
                 if (this.queue.length >= SEND_QUEUE_MAX)
                     return Promise.reject(Error("NERONET_REQUEST_CAPACITY"));
                 return new Promise((resolve2, reject) => {
-                    const entry = { cmd, body, replyTimeoutMs, resolve: resolve2, reject, timer: setTimeout(() => {
+                    const entry = { cmd, body, replyTimeoutMs, assertCurrent, resolve: resolve2, reject, timer: setTimeout(() => {
                             const i = this.queue.indexOf(entry);
                             if (i >= 0) {
                                 this.queue.splice(i, 1);
@@ -11100,14 +11106,15 @@ var init_native_client = __esm({
                         continue;
                     }
                     try {
-                        this.start(e.cmd, e.body, e.replyTimeoutMs).then(e.resolve, e.reject);
+                        this.start(e.cmd, e.body, e.replyTimeoutMs, e.assertCurrent).then(e.resolve, e.reject);
                     }
                     catch (error) {
                         e.reject(error);
                     }
                 }
             }
-            start(cmd, body, replyTimeoutMs) {
+            start(cmd, body, replyTimeoutMs, assertCurrent = null) {
+                assertCurrent?.();
                 const id = this.next++;
                 const frame = encode2({ op: OP.request, requestId: id, flags: 1, cmd, body });
                 return new Promise((resolve2, reject) => {
@@ -19216,11 +19223,11 @@ var init_schema = __esm({
         WIRE2 = { double: 1, fixed64: 1, sfixed64: 1, float: 5, fixed32: 5, sfixed32: 5 };
     }
 });
-async function invokeOidb(transport, service, body) {
+async function invokeOidb(transport, service, body, options) {
     const { command: command2, subCommand } = service;
     const inner = service.request.encode(body), reserved = service.reserved ?? 0;
     const bytes = inner.length ? Envelope.encode({ command: command2, subCommand, errorCode: 0, body: inner, errorMsg: "", reserved }) : Buffer.concat([Envelope.encode({ command: command2, subCommand }), EMPTY_BODY_FIELD, Envelope.encode({ reserved })]);
-    const reply = await transport.send(oidbCommandName(command2, subCommand), bytes);
+    const reply = await transport.send(oidbCommandName(command2, subCommand), bytes, options);
     const accepted = (code) => code === 0 || (service.acceptedCodes ?? []).includes(code);
     if (reply.error && !accepted(reply.error))
         throw new OidbError(reply.error, reply.message ?? "", command2, subCommand);
@@ -22503,7 +22510,7 @@ var init_outbound = __esm({
             async send(target, segments, resolved2 = {}) {
                 const random = this.random();
                 const { bytes, clientSequence } = this.buildRequest(target, segments, random, resolved2);
-                const reply = await this.transport.send(SEND_MESSAGE_COMMAND, bytes);
+                const reply = await this.transport.send(SEND_MESSAGE_COMMAND, bytes, { assertCurrent: target.assertCurrent });
                 if (reply.error)
                     throw new SendRejectedError("NERONET_SEND_TRANSPORT_FAILED", `${reply.error} ${reply.message ?? ""}`.trim());
                 if (!reply.body?.length)
@@ -22958,7 +22965,7 @@ var init_directory = __esm({
                 this.inflight = new Map();
                 this.generations = new Map();
             }
-            async #get(key2, load, fresh2) {
+            async #get(key2, load, fresh2, commit = null) {
                 const hit = this.cache.get(key2);
                 if (!fresh2 && hit && this.now() - hit.at < this.ttlMs) {
                     this.cache.delete(key2);
@@ -22976,6 +22983,7 @@ var init_directory = __esm({
                         const value = await Promise.resolve().then(load);
                         if ((this.generations.get(key2) ?? 0) !== generation || this.inflight.get(key2) !== p2)
                             return value;
+                        commit?.(value);
                         this.failures.delete(key2);
                         this.cache.delete(key2);
                         this.cache.set(key2, { at: this.now(), value });
@@ -23009,12 +23017,10 @@ var init_directory = __esm({
                 return g ?? null;
             }
             async members(groupId, { fresh: fresh2 = false } = {}) {
-                return this.#get(`members:${groupId}`, async () => {
-                    const list = await this.fetch.members(String(groupId));
+                return this.#get(`members:${groupId}`, () => this.fetch.members(String(groupId)), fresh2, (list) => {
                     for (const m of list)
                         this.learnUid(m.uin, m.uid);
-                    return list;
-                }, fresh2);
+                });
             }
             async member(groupId, uin, { fresh: fresh2 = false } = {}) {
                 let m = (await this.members(groupId, { fresh: fresh2 })).find((x) => x.uin === String(uin));
@@ -23051,19 +23057,15 @@ var init_directory = __esm({
                 return hit?.value.find((x) => x.uin === String(uin)) ?? null;
             }
             async friends({ fresh: fresh2 = false } = {}) {
-                return this.#get("friends", async () => {
-                    const list = await this.fetch.friends();
+                return this.#get("friends", () => this.fetch.friends(), fresh2, (list) => {
                     for (const f of list)
                         this.learnUid(f.uin, f.uid);
-                    return list;
-                }, fresh2);
+                });
             }
             profile(uin, { fresh: fresh2 = false } = {}) {
-                return this.#get(`profile:${uin}`, async () => {
-                    const p2 = await this.fetch.profile(String(uin));
+                return this.#get(`profile:${uin}`, () => this.fetch.profile(String(uin)), fresh2, (p2) => {
                     this.learnUid(p2.uin, p2.uid);
-                    return p2;
-                }, fresh2);
+                });
             }
         };
     }
@@ -24565,10 +24567,10 @@ var init_highway = __esm({
                     conn.socket?.destroy();
                 }
             }
-            async session() {
+            async session(assertCurrent = null) {
                 let reply;
                 try {
-                    reply = await this.transport.send(HIGHWAY_SESSION_COMMAND, buildSessionRequest());
+                    reply = await this.transport.send(HIGHWAY_SESSION_COMMAND, buildSessionRequest(), { assertCurrent });
                 }
                 catch (e) {
                     throw new HighwayError("session", `request failed: ${e?.message ?? e}`, e);
@@ -24613,7 +24615,7 @@ var init_highway = __esm({
                 if (this.closed)
                     throw stopped();
                 assertCurrent?.();
-                const session = await this.session();
+                const session = await this.session(assertCurrent);
                 assertCurrent?.();
                 await reviewHighwayEndpoints(session.servers);
                 assertCurrent?.();
@@ -24987,11 +24989,14 @@ async function checkDestination(url, { lookup = (h) => dns.lookup(h, { all: true
     if (!addresses.length || addresses.some(blockedAddress))
         throw refused("the address is in this computer or a private network");
 }
-async function fetchChecked(fetchImpl, url, init = {}, { lookup } = {}) {
+async function fetchChecked(fetchImpl, url, init = {}, { lookup, assertCurrent = null } = {}) {
     let current3 = url;
     for (let hop = 0;; hop++) {
+        assertCurrent?.();
         await checkDestination(current3, lookup ? { lookup } : void 0);
+        assertCurrent?.();
         const res = await fetchImpl(current3, { ...init, redirect: "manual" });
+        assertCurrent?.();
         const location = res.headers?.get?.("location");
         if ([301, 302, 303, 307, 308].includes(res.status) && location) {
             if (hop >= MAX_REDIRECTS)
@@ -25001,6 +25006,7 @@ async function fetchChecked(fetchImpl, url, init = {}, { lookup } = {}) {
             }
             catch {
             }
+            assertCurrent?.();
             current3 = new URL(location, current3).href;
             continue;
         }
@@ -25008,7 +25014,7 @@ async function fetchChecked(fetchImpl, url, init = {}, { lookup } = {}) {
     }
 }
 function checkedFetch(fetchImpl, options = {}) {
-    const f = (url, init) => fetchChecked(fetchImpl, url, init, { lookup: options.lookup });
+    const f = (url, init, { assertCurrent = null } = {}) => fetchChecked(fetchImpl, url, init, { lookup: options.lookup, assertCurrent });
     f.checked = true;
     return f;
 }
@@ -25068,18 +25074,21 @@ function fileNameFromUrl(url) {
         return "";
     }
 }
-async function download2(url, what, maxBytes, fetchImpl, lookup) {
+async function download2(url, what, maxBytes, fetchImpl, lookup, assertCurrent = null) {
     const attempt = async (headers3) => {
+        assertCurrent?.();
         let resp;
         const init = { headers: headers3, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) };
         try {
-            resp = await (fetchImpl.checked ? fetchImpl(url, init) : fetchChecked(fetchImpl, url, init, { lookup }));
+            resp = await (fetchImpl.checked ? fetchImpl(url, init, { assertCurrent }) : fetchChecked(fetchImpl, url, init, { lookup, assertCurrent }));
         }
         catch (e) {
+            assertCurrent?.();
             if (e?.code === "NERONET_DOWNLOAD_REFUSED")
                 throw new MediaSourceError("NERONET_DOWNLOAD_REFUSED", e.message.replace(/^NERONET_DOWNLOAD_REFUSED: /, ""));
             throw invalid8(`${what} download failed`);
         }
+        assertCurrent?.();
         if (!resp.ok)
             throw invalid8(`${what} download failed`);
         const declared = Number(resp.headers.get("content-length") ?? 0);
@@ -25089,6 +25098,7 @@ async function download2(url, what, maxBytes, fetchImpl, lookup) {
         let total = 0;
         if (!resp.body) {
             const b = Buffer.from(await resp.arrayBuffer());
+            assertCurrent?.();
             if (b.length > maxBytes)
                 throw tooLarge(what, b.length, maxBytes);
             return b;
@@ -25096,7 +25106,9 @@ async function download2(url, what, maxBytes, fetchImpl, lookup) {
         const reader = resp.body.getReader();
         try {
             for (;;) {
+                assertCurrent?.();
                 const { done, value } = await reader.read();
+                assertCurrent?.();
                 if (done)
                     break;
                 total += value.byteLength;
@@ -25109,6 +25121,7 @@ async function download2(url, what, maxBytes, fetchImpl, lookup) {
             }
         }
         catch (e) {
+            assertCurrent?.();
             if (e instanceof MediaSourceError)
                 throw e;
             throw invalid8(`${what} download interrupted: ${e?.message ?? e}`);
@@ -25127,17 +25140,20 @@ async function download2(url, what, maxBytes, fetchImpl, lookup) {
         return await attempt(headers2);
     }
     catch (e) {
+        assertCurrent?.();
         if (e.code === "NERONET_MEDIA_TOO_LARGE" || e.code === "NERONET_DOWNLOAD_REFUSED")
             throw e;
         try {
             return await attempt({ ...headers2, Referer: url });
         }
         catch {
+            assertCurrent?.();
             throw e;
         }
     }
 }
-async function loadMediaSource(source, { what = "media", maxBytes, fetchImpl = fetch, lookup }) {
+async function loadMediaSource(source, { what = "media", maxBytes, fetchImpl = fetch, lookup, assertCurrent = null }) {
+    assertCurrent?.();
     if (!source)
         throw invalid8(`${what} source is empty`);
     const inline = inlinePayload(source);
@@ -25150,7 +25166,7 @@ async function loadMediaSource(source, { what = "media", maxBytes, fetchImpl = f
         return { bytes, fileName: "" };
     }
     if (/^https?:\/\//i.test(source))
-        return { bytes: await download2(source, what, maxBytes, fetchImpl, lookup), fileName: fileNameFromUrl(source) };
+        return { bytes: await download2(source, what, maxBytes, fetchImpl, lookup, assertCurrent), fileName: fileNameFromUrl(source) };
     let file;
     try {
         file = allowedLocalFile(localPath(source));
@@ -25616,7 +25632,7 @@ async function uploadImage(transport, highway, scene, target, image, { clientRan
     assertCurrent?.();
     let body;
     try {
-        body = await invokeOidb(transport, uploadService(scene), buildUploadRequest(scene, target, image, clientRandomId, { tempGroupId }));
+        body = await invokeOidb(transport, uploadService(scene), buildUploadRequest(scene, target, image, clientRandomId, { tempGroupId }), { assertCurrent });
     }
     catch (e) {
         throw new MediaUploadError(`upload request failed: ${e?.message ?? e}`, e);
@@ -28786,7 +28802,7 @@ var init_send = __esm({
                     if (/^https:\/\//i.test(source))
                         source = await core2.rkeys.resign(source, target.kind === "group").catch(() => source);
                     target.assertCurrent?.();
-                    const { bytes, fileName: fileName2 } = await loadMediaSource(source, { what: "image", maxBytes: IMAGE_MAX_BYTES, fetchImpl: core2.fetchImpl });
+                    const { bytes, fileName: fileName2 } = await loadMediaSource(source, { what: "image", maxBytes: IMAGE_MAX_BYTES, fetchImpl: core2.fetchImpl, assertCurrent: target.assertCurrent });
                     target.assertCurrent?.();
                     const subType = Number(seg.data?.sub_type ?? seg.data?.subType ?? 0) || 0;
                     const image = describeImage(bytes, { fileName: fileName2, subType, summary: seg.data?.summary ? String(seg.data.summary) : "" });

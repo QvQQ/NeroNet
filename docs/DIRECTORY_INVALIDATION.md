@@ -93,3 +93,7 @@ The reviewed production diff contains only the `allShut` conversion and Director
 ## Verification limits
 
 Synthetic protocol fixtures verify the published JavaScript's contracts and request ordering. They do not prove actual QQ server state, real push delivery, native/platform compatibility, or live deployment. The existing bundle checksum will need regeneration by the integrating agent after all bundle patches are combined.
+
+## Integrated review regression coverage
+
+Three additional old-profile/friend/member completion tests failed before moving UID learning into the current-owned completion hook. They now pass with the original 50 tests (53/53). An old caller may receive its result, but cannot change the shared UID index after invalidation.
